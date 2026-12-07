@@ -81,8 +81,18 @@ function renderStatus() {
   $('#connect-button span').textContent = s.connected ? 'WhatsApp conectado' : s.state === 'qr' ? 'Aguardando leitura' : ['connecting', 'reconnecting'].includes(s.state) ? 'Conectando...' : 'Gerar QR Code';
   $('#disconnect-button').disabled = mutating || !fresh || ['disconnected', 'logged_out'].includes(s.state);
   $('#unlink-button').disabled = mutating || !fresh;
+  $('#unlink-button').textContent = s.connected ? 'Trocar número' : 'Redefinir vínculo e gerar QR';
   $('#qr-title').textContent = !fresh ? 'Conexão com painel perdida' : s.connected ? 'Tudo conectado!' : ['connecting', 'reconnecting'].includes(s.state) ? 'Conectando ao WhatsApp...' : s.state === 'error' ? 'Vamos tentar novamente?' : s.state === 'qr' ? 'Preparando seu QR Code...' : 'Vamos conectar?';
   $('#qr-description').textContent = !fresh ? 'O QR foi ocultado. Aguarde a reconexão ao painel.' : s.connected ? 'O WhatsApp está vinculado. Você pode controlar a Luna pela visão geral.' : s.state === 'error' ? 'Verifique os aparelhos conectados no WhatsApp e tente conectar novamente.' : ['connecting', 'reconnecting', 'qr'].includes(s.state) ? 'O QR aparecerá assim que estiver disponível.' : 'Gere o QR Code para vincular o WhatsApp da barbearia.';
+  if (fresh && s.state === 'error') {
+    const reasons = {
+      500: 'O WhatsApp indicou falha de sessão. Use “Redefinir vínculo e gerar QR” para parear de novo.',
+      411: 'O vínculo é incompatível. Use “Redefinir vínculo e gerar QR” e escaneie pelo celular.',
+      440: 'Outra conexão assumiu esta sessão. Encerre a outra instância antes de reconectar.',
+      403: 'O WhatsApp recusou a conexão. Confira a situação da conta no celular.',
+    };
+    $('#qr-description').textContent = reasons[s.lastDisconnectCode] ?? 'Tente conectar novamente. Se o vínculo estiver travado, use “Redefinir vínculo e gerar QR”.';
+  }
   if (!fresh || s.connected || !s.qrAvailable) resetQr();
   if (!qrExpiry) $('#qr-expiry').textContent = s.connected ? 'Conexão confirmada pelo WhatsApp.' : 'O QR Code aparece aqui e se atualiza automaticamente.';
 }
@@ -111,8 +121,9 @@ async function refresh() {
     if (currentPage === 'connection' && data.status.qrAvailable && !data.status.connected && !document.hidden) {
       try {
         const qr = await api('whatsapp/qrcode');
-        if (authenticated && !document.hidden && epoch === sessionEpoch && currentPage === 'connection' && Date.parse(qr.expiresAt) > Date.now() && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(qr.qrDataUrl)) {
-          $('#qr-image').src = qr.qrDataUrl; $('#qr-image').hidden = false; $('#qr-placeholder').hidden = true; qrExpiry = Date.parse(qr.expiresAt);
+        const remaining = Date.parse(qr.expiresAt) - Date.parse(data.serverTime);
+        if (authenticated && !document.hidden && epoch === sessionEpoch && currentPage === 'connection' && remaining > 0 && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(qr.qrDataUrl)) {
+          $('#qr-image').src = qr.qrDataUrl; $('#qr-image').hidden = false; $('#qr-placeholder').hidden = true; qrExpiry = Date.now() + remaining;
         }
       } catch { resetQr(); }
     }
@@ -339,8 +350,11 @@ $$('[data-wa]').forEach(button => button.addEventListener('click', async () => {
   resetQr(); await mutate(() => api(`whatsapp/${action}`, { method: 'POST', body: '{}' }), action === 'connect' ? 'Conexão iniciada. Aguarde o QR Code.' : 'WhatsApp desconectado.');
 }));
 $('#unlink-button').addEventListener('click', async () => {
-  if (await confirmAction('Trocar o número do WhatsApp?', 'O vínculo atual será removido. Depois, gere um novo QR Code e escaneie com o número que deseja conectar.', 'Remover vínculo')) {
-    resetQr(); await mutate(() => api('whatsapp/logout', { method: 'POST', body: '{}' }), 'Vínculo removido. Gere um novo QR Code.');
+  if (await confirmAction('Gerar QR para um novo vínculo?', 'A sessão salva do WhatsApp será removida. Escaneie o novo código com o celular da barbearia para voltar a atender.', 'Redefinir e gerar QR')) {
+    resetQr(); await mutate(async () => {
+      await api('whatsapp/logout', { method: 'POST', body: '{}' });
+      return api('whatsapp/connect', { method: 'POST', body: '{}' });
+    }, 'Pareamento iniciado. Aguarde o QR Code.');
   }
 });
 $('#check-integration').addEventListener('click', async () => {

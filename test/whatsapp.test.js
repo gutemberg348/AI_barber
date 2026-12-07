@@ -55,3 +55,59 @@ test('conexão substituída exige intervenção em vez de loop de reconexão', a
   await manager.onUpdate({ connection: 'close', lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionReplaced } } } }, sockets[0]);
   assert.equal(manager.state, 'error'); assert.equal(manager.manualStop, true);
 });
+
+test('sessão inválida pode ser redefinida e parear novamente sem afetar pedidos', async t => {
+  const { manager, store, sockets } = setup(t);
+  store.set('pending', 'teste', { state: 'prepared' });
+  await manager.connect();
+  const old = sockets[0];
+  old.ev.emit('creds.update');
+  await old.options.auth.keys.set({ session: { old: 'persistida' } });
+  await manager.onUpdate({ connection: 'close', lastDisconnect: { error: { statusCode: DisconnectReason.badSession } } }, old);
+  assert.equal(manager.status().lastDisconnectCode, 500);
+  await manager.logout();
+  await manager.connect();
+  old.ev.emit('creds.update');
+  await old.options.auth.keys.set({ session: { old: 'tardia' } });
+  old.ev.emit('connection.update', { qr: 'expirado' });
+  assert.equal(store.count('auth'), 0);
+  assert.equal(manager.status().qrAvailable, false);
+  assert.deepEqual(store.get('pending', 'teste'), { state: 'prepared' });
+  sockets[1].ev.emit('connection.update', { qr: 'novo' });
+  assert.equal((await manager.qrCode()).qr, 'novo');
+});
+
+test('logout remoto com falha ainda permite gerar novo QR', async t => {
+  const { manager, store, sockets } = setup(t);
+  await manager.connect();
+  await manager.onUpdate({ connection: 'open' }, sockets[0]);
+  sockets[0].ev.emit('creds.update');
+  sockets[0].logout = async () => { throw new Error('rede caiu'); };
+  sockets[0].end = () => new Promise(() => {});
+  const reset = manager.logout();
+  const connect = manager.connect();
+  await Promise.all([reset, connect]);
+  assert.equal(store.get('auth', 'creds'), null);
+  assert.equal(sockets.length, 2);
+  sockets[1].ev.emit('connection.update', { qr: 'novo' });
+  assert.equal((await manager.qrCode()).qr, 'novo');
+});
+
+test('pareamento travado ou QR expirado sem substituto reconecta com credenciais preservadas', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { manager, store, sockets } = setup(t);
+  await manager.connect();
+  sockets[0].ev.emit('creds.update');
+  t.mock.timers.tick(45000);
+  assert.equal(manager.status().state, 'reconnecting');
+  t.mock.timers.tick(1000);
+  assert.equal(sockets.length, 2);
+  sockets[1].ev.emit('connection.update', { qr: 'primeiro' });
+  t.mock.timers.tick(70000);
+  assert.equal(manager.status().state, 'reconnecting');
+  assert.equal(manager.status().qrAvailable, false);
+  assert.ok(store.get('auth', 'creds'));
+  t.mock.timers.tick(2000);
+  sockets[2].ev.emit('connection.update', { qr: 'segundo' });
+  assert.equal((await manager.qrCode()).qr, 'segundo');
+});

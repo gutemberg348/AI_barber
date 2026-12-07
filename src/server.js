@@ -55,7 +55,9 @@ async function main() {
       if (processor.send && whatsapp.status().connected) processor.setTransport(processor.send);
     }, 30000);
     pruneTimer.unref(); retryTimer.unref();
-    if (config.WHATSAPP_AUTO_CONNECT) await whatsapp.connect();
+    if (config.WHATSAPP_AUTO_CONNECT) await whatsapp.connect().catch(() => {
+      logger.warn({ event: 'whatsapp_auto_connect_failed' }, 'Use o painel para recuperar a conexão');
+    });
     process.once('SIGINT', () => void stop());
     process.once('SIGTERM', () => void stop());
     logger.info({ event: 'started', port: config.PORT }, 'Luna pronta para configuração/conexão via API');

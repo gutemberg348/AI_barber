@@ -40,16 +40,17 @@ export class WhatsAppManager {
     process.stdout.write('\nLuna — conecte o WhatsApp da barbearia\nAbra WhatsApp > Aparelhos conectados > Conectar um aparelho.\nLeia o QR Code abaixo (ele será atualizado quando necessário):\n\n' + rendered + '\n');
   }
   async connect() {
+    if (this.logoutTask) await this.logoutTask;
     if (this.socket || ['connecting', 'qr', 'connected'].includes(this.state)) return this.status();
     clearTimeout(this.retryTimer);
     this.manualStop = false;
     const generation = ++this.generation;
     this.qr = null;
     this.change('connecting');
-    const auth = sqliteAuthState(this.store);
     try {
+      const auth = sqliteAuthState(this.store, () => generation === this.generation);
       const socket = this.socketFactory({
-        auth: auth.state, browser: Browsers.ubuntu('Luna'),
+        auth: auth.state, browser: Browsers.ubuntu('Chrome'),
         // Baileys pode registrar material sensível em logs internos. Não os encaminhamos.
         logger: pino({ level: 'silent' }), markOnlineOnConnect: false,
         syncFullHistory: false, shouldSyncHistoryMessage: () => false,
@@ -57,6 +58,7 @@ export class WhatsAppManager {
         getMessage: async () => undefined,
       });
       this.socket = socket;
+      this.waitForPairing(socket, 45000);
       socket.ev.on('creds.update', () => {
         if (generation === this.generation) auth.saveCreds();
       });
@@ -71,26 +73,45 @@ export class WhatsAppManager {
           for (const message of event.messages) {
             if (generation !== this.generation) break;
             const incoming = await incomingMessage(message, socket, this.config);
+            if (generation !== this.generation) break;
             this.processor.accept(incoming);
           }
         }).catch(() => this.logger.warn({ event: 'incoming_failed' }, 'Mensagem não pôde ser interpretada'));
       });
     } catch {
+      ++this.generation;
+      clearTimeout(this.pairingTimer);
       this.socket = null;
       this.change('error');
+      this.logger.warn({ event: 'whatsapp_start_failed' }, 'Falha ao carregar a sessão ou abrir a conexão');
       throw new Error('Falha ao iniciar WhatsApp.');
     }
     return this.status();
   }
+  waitForPairing(socket, ms) {
+    clearTimeout(this.pairingTimer);
+    this.pairingTimer = setTimeout(() => {
+      if (socket !== this.socket) return;
+      // end() do Baileys publica connection.close. Também finalize localmente
+      // se o transporte travado não publicar mais eventos.
+      const error = Object.assign(new Error('Tempo de pareamento excedido'), { output: { statusCode: DisconnectReason.timedOut } });
+      void this.onUpdate({ connection: 'close', lastDisconnect: { error } }, socket);
+      this.endDetached(socket, error);
+    }, ms);
+    this.pairingTimer.unref?.();
+  }
   async onUpdate(update, socket) {
+    if (socket !== this.socket) return;
     if (update.qr) {
       this.qr = { value: update.qr, expiresAt: Date.now() + 60000 };
       this.change('qr');
+      this.waitForPairing(socket, 70000);
       if (this.config.WHATSAPP_PRINT_QR) {
         this.printTerminalQr(this.qr).catch(() => this.logger.warn({ event: 'terminal_qr_failed' }, 'Não foi possível exibir o QR no terminal; use o endpoint de QR'));
       }
     }
     if (update.connection === 'open') {
+      clearTimeout(this.pairingTimer);
       this.qr = null;
       this.retryCount = 0;
       this.connectedAt = new Date().toISOString();
@@ -108,7 +129,12 @@ export class WhatsAppManager {
       this.logger.info({ event: 'whatsapp_connected' }, 'WhatsApp conectado');
     }
     if (update.connection === 'close') {
-      const code = update.lastDisconnect?.error?.output?.statusCode ?? 0;
+      ++this.generation;
+      clearTimeout(this.pairingTimer);
+      const error = update.lastDisconnect?.error;
+      const status = Number(error?.output?.statusCode ?? error?.statusCode);
+      const code = Number.isInteger(status) ? status : 0;
+      this.logger.warn({ event: 'whatsapp_closed', code, retry: this.retryCount }, 'Conexão do WhatsApp encerrada');
       this.lastDisconnectCode = code;
       this.qr = null;
       this.socket = null;
@@ -118,6 +144,7 @@ export class WhatsAppManager {
         this.store.clear('auth');
         this.change('logged_out');
         this.manualStop = true;
+        this.retryCount = 0;
         return;
       }
       if ([DisconnectReason.connectionReplaced, DisconnectReason.badSession, DisconnectReason.multideviceMismatch, DisconnectReason.forbidden].includes(code)) {
@@ -128,29 +155,60 @@ export class WhatsAppManager {
       if (this.manualStop) { this.change('disconnected'); return; }
       if (this.retryCount >= 10) { this.change('error'); this.retryCount = 0; return; }
       this.change('reconnecting');
-      const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(30000, 1000 * 2 ** this.retryCount++);
+      const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(30000, 1000 * 2 ** this.retryCount);
+      this.retryCount++;
       this.retryTimer = setTimeout(() => this.connect().catch(() => this.logger.warn({ event: 'reconnect_failed' }, 'Reconexão falhou')), delay);
       this.retryTimer.unref?.();
     }
   }
-  async disconnect() {
+  detach() {
     this.manualStop = true;
     ++this.generation;
     clearTimeout(this.retryTimer);
+    clearTimeout(this.pairingTimer);
+    this.retryCount = 0;
     const socket = this.socket;
     this.socket = null;
     this.qr = null;
     this.connectedAt = null;
     this.processor.setTransport(null);
     this.change('disconnected');
-    socket?.end(undefined);
+    return socket;
+  }
+  endDetached(socket, error) {
+    // Um transporte antigo pode aguardar indefinidamente o fechamento remoto.
+    // A geração já foi invalidada e ele não pode mais escrever na sessão.
+    Promise.resolve().then(() => socket?.end(error)).catch(() =>
+      this.logger.warn({ event: 'whatsapp_end_failed' }, 'Falha ao encerrar o transporte antigo'));
+  }
+  async disconnect() {
+    this.endDetached(this.detach());
     return this.status();
   }
   async logout() {
-    if (this.socket) await this.socket.logout();
-    await this.disconnect();
+    if (this.logoutTask) return this.logoutTask;
+    const connected = this.state === 'connected';
+    const socket = this.detach();
     this.store.clear('auth');
     this.change('logged_out');
-    return this.status();
+    this.lastDisconnectCode = null;
+    this.logoutTask = (async () => {
+      let timer;
+      try {
+        if (connected && socket) {
+          await Promise.race([socket.logout(), new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('logout_timeout')), 5000);
+          })]);
+        }
+      } catch {
+        this.logger.warn({ event: 'whatsapp_logout_remote_failed' }, 'Sessão local limpa; remoção no celular não confirmada');
+      } finally {
+        clearTimeout(timer);
+        this.endDetached(socket);
+      }
+      return this.status();
+    })();
+    try { return await this.logoutTask; }
+    finally { this.logoutTask = null; }
   }
 }

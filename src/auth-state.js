@@ -1,6 +1,6 @@
 import { initAuthCreds, proto } from '@whiskeysockets/baileys';
 
-export function sqliteAuthState(store) {
+export function sqliteAuthState(store, isCurrent = () => true) {
   const creds = store.get('auth', 'creds') ?? initAuthCreds();
   return {
     state: {
@@ -8,6 +8,7 @@ export function sqliteAuthState(store) {
       keys: {
         async get(type, ids) {
           const data = {};
+          if (!isCurrent()) return data;
           for (const id of ids) {
             let value = store.get('auth', `${type}:${id}`);
             if (type === 'app-state-sync-key' && value) value = proto.Message.AppStateSyncKeyData.fromObject(value);
@@ -16,6 +17,7 @@ export function sqliteAuthState(store) {
           return data;
         },
         async set(data) {
+          if (!isCurrent()) return;
           store.transaction(() => {
             for (const [type, entries] of Object.entries(data)) {
               for (const [id, value] of Object.entries(entries)) {
@@ -27,6 +29,6 @@ export function sqliteAuthState(store) {
         },
       },
     },
-    saveCreds: () => store.set('auth', 'creds', creds),
+    saveCreds: () => { if (isCurrent()) store.set('auth', 'creds', creds); },
   };
 }
