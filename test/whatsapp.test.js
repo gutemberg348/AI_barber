@@ -5,7 +5,7 @@ import { DisconnectReason } from '@whiskeysockets/baileys';
 import { WhatsAppManager } from '../src/whatsapp.js';
 import { config, logger, memoryStore } from './helpers.js';
 
-function setup(t) {
+function setup(t, options = {}) {
   const store = memoryStore();
   const sockets = [];
   const processor = { setTransport(send, downloadAudio) { this.send = send; this.downloadAudio = downloadAudio; }, accept() {} };
@@ -13,11 +13,46 @@ function setup(t) {
     socketFactory(options) {
       const socket = { ev: new EventEmitter(), options, end() {}, async logout() {}, async sendMessage() {} };
       sockets.push(socket); return socket;
-    },
+    }, ...options,
   });
   t.after(async () => { await manager.disconnect(); store.close(); });
   return { manager, store, sockets, processor };
 }
+
+test('após 405 consulta a versão do WhatsApp Web, mantém vínculo e registra QR sem conteúdo privado', async t => {
+  const events = [];
+  const version = [2, 3000, 1234567890];
+  let lookups = 0;
+  const { manager, sockets, store } = setup(t, {
+    logger: { info: data => events.push(data), warn: data => events.push(data), error: assert.fail },
+    resolveVersion: async () => { lookups++; return { version, isLatest: true }; },
+  });
+  await manager.connect();
+  assert.equal(lookups, 0);
+  sockets[0].ev.emit('creds.update');
+  const key = sockets[0].options.auth.creds.noiseKey;
+  await manager.onUpdate({ connection: 'close', lastDisconnect: { error: { output: { statusCode: 405 } } } }, sockets[0]);
+  await manager.connect();
+  assert.equal(lookups, 1);
+  assert.deepEqual(sockets[1].options.version, version);
+  assert.deepEqual(store.get('auth', 'creds').noiseKey, key);
+  await manager.onUpdate({ qr: 'private-pairing-code' }, sockets[1]);
+  await manager.qrCode(); await manager.qrCode();
+  assert.equal(events.filter(e => e.event === 'whatsapp_qr_rendered').length, 1);
+  assert.ok(events.some(e => e.event === 'whatsapp_qr_received'));
+  assert.ok(!JSON.stringify(events).includes('private-pairing-code'));
+});
+
+test('desconectar durante a consulta de versão impede abertura tardia de socket', async t => {
+  let finish;
+  const { manager, sockets } = setup(t, { resolveVersion: () => new Promise(resolve => { finish = resolve; }) });
+  await manager.connect();
+  await manager.onUpdate({ connection: 'close', lastDisconnect: { error: { statusCode: 405 } } }, sockets[0]);
+  const reconnect = manager.connect();
+  await manager.disconnect();
+  finish({ version: [2, 3000, 5678], isLatest: true }); await reconnect;
+  assert.equal(sockets.length, 1); assert.equal(manager.state, 'disconnected');
+});
 
 test('connect é idempotente; QR expira e desaparece ao conectar; disconnect preserva credenciais', async t => {
   const { manager, store, sockets, processor } = setup(t);

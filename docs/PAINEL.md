@@ -12,6 +12,14 @@ O painel acompanha o backend Node.js em **`/painel`**. Endereço padrão no comp
 
 Se a conexão cair, aguarde a reconexão. Se o painel continuar sem QR, abra **WhatsApp → Redefinir vínculo e gerar QR** e confirme. Essa ação limpa somente as credenciais locais do WhatsApp e inicia outra tentativa de pareamento. Se o aparelho antigo ainda aparecer no celular, você pode removê-lo em **Aparelhos conectados**. O evento `whatsapp_closed` nos logs do serviço traz o código de desconexão para diagnóstico.
 
+Se aparecer o código 405, aguarde a próxima tentativa. O bot consulta a versão anunciada pelo WhatsApp Web antes de reconectar com a sessão salva. Para acompanhar na VPS, execute na pasta do projeto:
+
+```sh
+docker compose -p luna-ia -f compose.yaml logs --since=30m --timestamps -f luna
+```
+
+Em `whatsapp_connecting`, confira `webVersion` e `savedLogin`. O evento `whatsapp_qr_received` indica que o WhatsApp emitiu o código. Ao abrir a aba WhatsApp no painel, `whatsapp_qr_rendered` indica que a API preparou a imagem. Uma sessão válida pode ir diretamente para `whatsapp_connected`. Se aparecer `whatsapp_version_lookup_failed`, confira se o container consegue acessar `https://web.whatsapp.com/sw.js`. Ctrl+C encerra a visualização dos logs.
+
 Na primeira tela, **Seu atendimento**, o interruptor liga/desliga a Luna. Em **Pausa programada**, escolha uma hora e se deve repetir só na próxima ocorrência ou todos os dias. O cálculo usa o fuso da barbearia mostrado na tela. Se a hora já passou, vale a próxima ocorrência. A programação fica no banco e funciona com o painel fechado; ao reiniciar o servidor, uma pausa vencida é aplicada. A pausa não religa a Luna sozinha: use o interruptor. Cancelar a programação não altera o estado atual. Operações já enviadas ao site podem terminar. O painel usa Inter hospedada no próprio servidor, sem buscar fontes externas no navegador.
 
 Os ensinamentos ficam no SQLite criptografado do projeto. Limites: 30 itens, 1.500 caracteres por orientação e 18.000 no total. Duas abas não podem sobrescrever silenciosamente alterações: um conflito exige conferir a lista atualizada antes de salvar novamente. Os ensinamentos complementam o atendimento; catálogo, preços, vagas e reservas continuam vindo do site. As regras de confirmação do backend continuam obrigatórias.

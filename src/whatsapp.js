@@ -1,12 +1,14 @@
-import makeWASocket, { Browsers, DisconnectReason, downloadMediaMessage } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DEFAULT_CONNECTION_CONFIG, DisconnectReason, downloadMediaMessage, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { sqliteAuthState } from './auth-state.js';
 import { incomingMessage } from './messages.js';
 
 export class WhatsAppManager {
-  constructor({ store, config, processor, logger, socketFactory = makeWASocket }) {
-    Object.assign(this, { store, config, processor, logger, socketFactory });
+  constructor({ store, config, processor, logger, socketFactory = makeWASocket, resolveVersion = fetchLatestWaWebVersion }) {
+    Object.assign(this, { store, config, processor, logger, socketFactory, resolveVersion });
+    this.webVersion = DEFAULT_CONNECTION_CONFIG.version;
+    this.refreshVersion = false;
     this.socket = null;
     this.state = 'disconnected';
     this.changedAt = new Date().toISOString();
@@ -32,6 +34,10 @@ export class WhatsAppManager {
     if (!current || current.expiresAt <= Date.now()) return null;
     const image = await QRCode.toDataURL(current.value, { width: 320, margin: 2, errorCorrectionLevel: 'M' });
     if (this.qr !== current || current.expiresAt <= Date.now()) return null;
+    if (!current.rendered) {
+      current.rendered = true;
+      this.logger.info({ event: 'whatsapp_qr_rendered', generation: this.generation }, 'QR preparado para a API do painel');
+    }
     return { qr: current.value, qrDataUrl: image, expiresAt: new Date(current.expiresAt).toISOString() };
   }
   async printTerminalQr(current) {
@@ -48,9 +54,24 @@ export class WhatsAppManager {
     this.qr = null;
     this.change('connecting');
     try {
+      if (this.refreshVersion) {
+        let latest;
+        try { latest = await this.resolveVersion({ signal: AbortSignal.timeout(8000) }); }
+        catch { /* O socket pode tentar com a última versão conhecida. */ }
+        if (generation !== this.generation) return this.status();
+        if (latest?.isLatest && Array.isArray(latest.version) && latest.version.length === 3 &&
+            latest.version.every(n => Number.isSafeInteger(n) && n >= 0)) {
+          this.webVersion = latest.version;
+          this.refreshVersion = false;
+        } else {
+          this.logger.warn({ event: 'whatsapp_version_lookup_failed', generation }, 'Consulta da versão do WhatsApp Web indisponível');
+        }
+      }
       const auth = sqliteAuthState(this.store, () => generation === this.generation);
+      this.logger.info({ event: 'whatsapp_connecting', generation, webVersion: this.webVersion.join('.'),
+        savedLogin: Boolean(auth.state.creds.me?.id) }, 'Iniciando conexão com WhatsApp');
       const socket = this.socketFactory({
-        auth: auth.state, browser: Browsers.ubuntu('Chrome'),
+        auth: auth.state, browser: Browsers.ubuntu('Chrome'), version: this.webVersion,
         // Baileys pode registrar material sensível em logs internos. Não os encaminhamos.
         logger: pino({ level: 'silent' }), markOnlineOnConnect: false,
         syncFullHistory: false, shouldSyncHistoryMessage: () => false,
@@ -92,6 +113,7 @@ export class WhatsAppManager {
     clearTimeout(this.pairingTimer);
     this.pairingTimer = setTimeout(() => {
       if (socket !== this.socket) return;
+      this.logger.warn({ event: 'whatsapp_pairing_timeout', generation: this.generation, state: this.state, timeoutMs: ms }, 'Tempo de pareamento excedido');
       // end() do Baileys publica connection.close. Também finalize localmente
       // se o transporte travado não publicar mais eventos.
       const error = Object.assign(new Error('Tempo de pareamento excedido'), { output: { statusCode: DisconnectReason.timedOut } });
@@ -105,6 +127,7 @@ export class WhatsAppManager {
     if (update.qr) {
       this.qr = { value: update.qr, expiresAt: Date.now() + 60000 };
       this.change('qr');
+      this.logger.info({ event: 'whatsapp_qr_received', generation: this.generation }, 'WhatsApp emitiu QR para pareamento');
       this.waitForPairing(socket, 70000);
       if (this.config.WHATSAPP_PRINT_QR) {
         this.printTerminalQr(this.qr).catch(() => this.logger.warn({ event: 'terminal_qr_failed' }, 'Não foi possível exibir o QR no terminal; use o endpoint de QR'));
@@ -134,7 +157,9 @@ export class WhatsAppManager {
       const error = update.lastDisconnect?.error;
       const status = Number(error?.output?.statusCode ?? error?.statusCode);
       const code = Number.isInteger(status) ? status : 0;
-      this.logger.warn({ event: 'whatsapp_closed', code, retry: this.retryCount }, 'Conexão do WhatsApp encerrada');
+      this.logger.warn({ event: 'whatsapp_closed', code, retry: this.retryCount, generation: this.generation - 1,
+        state: this.state, webVersion: this.webVersion.join('.') }, 'Conexão do WhatsApp encerrada');
+      if (code === 405) this.refreshVersion = true;
       this.lastDisconnectCode = code;
       this.qr = null;
       this.socket = null;
