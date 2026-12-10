@@ -4,10 +4,16 @@ import QRCode from 'qrcode';
 import { sqliteAuthState } from './auth-state.js';
 import { incomingMessage } from './messages.js';
 
+function validWebVersion(version) {
+  return Array.isArray(version) && version.length === 3 &&
+    version.every(part => Number.isSafeInteger(part) && part >= 0) && version[0] > 0;
+}
+
 export class WhatsAppManager {
   constructor({ store, config, processor, logger, socketFactory = makeWASocket, resolveVersion = fetchLatestWaWebVersion }) {
     Object.assign(this, { store, config, processor, logger, socketFactory, resolveVersion });
-    this.webVersion = DEFAULT_CONNECTION_CONFIG.version;
+    const savedVersion = store.get('system', 'whatsapp-web-version');
+    this.webVersion = validWebVersion(savedVersion) ? savedVersion : DEFAULT_CONNECTION_CONFIG.version;
     this.refreshVersion = false;
     this.socket = null;
     this.state = 'disconnected';
@@ -59,8 +65,7 @@ export class WhatsAppManager {
         try { latest = await this.resolveVersion({ signal: AbortSignal.timeout(8000) }); }
         catch { /* O socket pode tentar com a última versão conhecida. */ }
         if (generation !== this.generation) return this.status();
-        if (latest?.isLatest && Array.isArray(latest.version) && latest.version.length === 3 &&
-            latest.version.every(n => Number.isSafeInteger(n) && n >= 0)) {
+        if (latest?.isLatest && validWebVersion(latest.version)) {
           this.webVersion = latest.version;
           this.refreshVersion = false;
         } else {
@@ -139,6 +144,7 @@ export class WhatsAppManager {
       this.retryCount = 0;
       this.connectedAt = new Date().toISOString();
       this.lastDisconnectCode = null;
+      this.store.set('system', 'whatsapp-web-version', this.webVersion);
       this.change('connected');
       this.processor.setTransport(async (jid, text) => {
         if (this.socket !== socket || this.state !== 'connected') throw new Error('WhatsApp desconectado');
@@ -159,7 +165,7 @@ export class WhatsAppManager {
       const code = Number.isInteger(status) ? status : 0;
       this.logger.warn({ event: 'whatsapp_closed', code, retry: this.retryCount, generation: this.generation - 1,
         state: this.state, webVersion: this.webVersion.join('.') }, 'Conexão do WhatsApp encerrada');
-      if (code === 405) this.refreshVersion = true;
+      if (code === 405 || (code === DisconnectReason.badSession && this.retryCount === 0)) this.refreshVersion = true;
       this.lastDisconnectCode = code;
       this.qr = null;
       this.socket = null;
@@ -170,18 +176,28 @@ export class WhatsAppManager {
         this.change('logged_out');
         this.manualStop = true;
         this.retryCount = 0;
+        this.logger.warn({ event: 'whatsapp_link_revoked', code }, 'WhatsApp encerrou o vínculo e exige novo pareamento');
         return;
       }
-      if ([DisconnectReason.connectionReplaced, DisconnectReason.badSession, DisconnectReason.multideviceMismatch, DisconnectReason.forbidden].includes(code)) {
+      if ([DisconnectReason.connectionReplaced, DisconnectReason.multideviceMismatch, DisconnectReason.forbidden].includes(code)) {
         this.change('error');
         this.manualStop = true;
         return;
       }
       if (this.manualStop) { this.change('disconnected'); return; }
-      if (this.retryCount >= 10) { this.change('error'); this.retryCount = 0; return; }
+      // O Baileys também usa 500 para erros genéricos. Reutilize o vínculo
+      // salvo mesmo depois de várias quedas e diminua a frequência das tentativas.
+      const slowRetry = this.retryCount >= 10;
+      if (slowRetry && !this.store.get('auth', 'creds')?.me?.id) {
+        this.change('error');
+        this.retryCount = 0;
+        return;
+      }
       this.change('reconnecting');
-      const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(30000, 1000 * 2 ** this.retryCount);
-      this.retryCount++;
+      const delay = slowRetry ? 60000 : code === DisconnectReason.restartRequired && this.retryCount === 0
+        ? 500 : Math.min(30000, 1000 * 2 ** this.retryCount);
+      if (!slowRetry) this.retryCount++;
+      this.logger.info({ event: 'whatsapp_retry_scheduled', code, delayMs: delay }, 'Nova tentativa de conexão agendada');
       this.retryTimer = setTimeout(() => this.connect().catch(() => this.logger.warn({ event: 'reconnect_failed' }, 'Reconexão falhou')), delay);
       this.retryTimer.unref?.();
     }

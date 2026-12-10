@@ -12,7 +12,7 @@ O painel acompanha o backend Node.js em **`/painel`**. Endereço padrão no comp
 
 Se a conexão cair, aguarde a reconexão. Se o painel continuar sem QR, abra **WhatsApp → Redefinir vínculo e gerar QR** e confirme. Essa ação limpa somente as credenciais locais do WhatsApp e inicia outra tentativa de pareamento. Se o aparelho antigo ainda aparecer no celular, você pode removê-lo em **Aparelhos conectados**. O evento `whatsapp_closed` nos logs do serviço traz o código de desconexão para diagnóstico.
 
-Se aparecer o código 405, aguarde a próxima tentativa. O bot consulta a versão anunciada pelo WhatsApp Web antes de reconectar com a sessão salva. Para acompanhar na VPS, execute na pasta do projeto:
+Se aparecer o código 405 ou 500, aguarde a reconexão. O bot reaproveita as credenciais do volume e consulta a versão do WhatsApp Web na recuperação. A última versão com conexão confirmada também fica salva entre reinícios. Se houver várias falhas seguidas com um vínculo salvo, o bot passa a tentar uma vez por minuto. Se o WhatsApp revogar o vínculo (401), escaneie um novo QR. Para acompanhar na VPS, execute na pasta do projeto:
 
 ```sh
 docker compose -p luna-ia -f compose.yaml logs --since=30m --timestamps -f luna

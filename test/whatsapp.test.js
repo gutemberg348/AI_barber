@@ -19,6 +19,36 @@ function setup(t, options = {}) {
   return { manager, store, sockets, processor };
 }
 
+test('erro 500 reutiliza a sessão após várias quedas e lembra a versão aceita ao reiniciar', async t => {
+  const version = [2, 3000, 1234567890];
+  const { manager, sockets, store, processor } = setup(t, { resolveVersion: async () => ({ version, isLatest: true }) });
+  await manager.connect();
+  sockets[0].options.auth.creds.me = { id: 'test@s.whatsapp.net' };
+  sockets[0].ev.emit('creds.update');
+  const saved = store.get('auth', 'creds');
+  const close = { connection: 'close', lastDisconnect: { error: { statusCode: 500 } } };
+  for (let i = 0; i < 12; i++) {
+    await manager.onUpdate(close, sockets[i]);
+    assert.equal(manager.state, 'reconnecting');
+    assert.equal(manager.status().qrAvailable, false);
+    await manager.connect();
+    assert.deepEqual(sockets[i + 1].options.auth.creds, saved);
+    assert.deepEqual(sockets[i + 1].options.version, version);
+  }
+  await manager.onUpdate({ connection: 'open' }, sockets.at(-1));
+  assert.equal(manager.retryCount, 0);
+  await manager.disconnect();
+  const restarted = new WhatsAppManager({ store, processor, config: config(), logger,
+    socketFactory(options) {
+      assert.deepEqual(options.version, version);
+      assert.deepEqual(options.auth.creds, saved);
+      return { ev: new EventEmitter(), end() {} };
+    },
+  });
+  try { await restarted.connect(); }
+  finally { await restarted.disconnect(); }
+});
+
 test('após 405 consulta a versão do WhatsApp Web, mantém vínculo e registra QR sem conteúdo privado', async t => {
   const events = [];
   const version = [2, 3000, 1234567890];

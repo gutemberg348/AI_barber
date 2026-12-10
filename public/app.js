@@ -86,7 +86,7 @@ function renderStatus() {
   $('#qr-description').textContent = !fresh ? 'O QR foi ocultado. Aguarde a reconexão ao painel.' : s.connected ? 'O WhatsApp está vinculado. Você pode controlar a Luna pela visão geral.' : s.state === 'error' ? 'Verifique os aparelhos conectados no WhatsApp e tente conectar novamente.' : ['connecting', 'reconnecting', 'qr'].includes(s.state) ? 'O QR aparecerá assim que estiver disponível.' : 'Gere o QR Code para vincular o WhatsApp da barbearia.';
   if (fresh && s.state === 'error') {
     const reasons = {
-      500: 'O WhatsApp indicou falha de sessão. Use “Redefinir vínculo e gerar QR” para parear de novo.',
+      500: 'A conexão falhou. Tente novamente para recuperar o vínculo salvo.',
       411: 'O vínculo é incompatível. Use “Redefinir vínculo e gerar QR” e escaneie pelo celular.',
       440: 'Outra conexão assumiu esta sessão. Encerre a outra instância antes de reconectar.',
       403: 'O WhatsApp recusou a conexão. Confira a situação da conta no celular.',
